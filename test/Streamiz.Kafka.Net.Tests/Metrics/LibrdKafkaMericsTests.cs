@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using Newtonsoft.Json;
@@ -845,6 +846,53 @@ namespace Streamiz.Kafka.Net.Tests.Metrics
             consumerStatisticsHandler.Publish(statistics);
         }
         
+        [Test]
+        public void TestConsumerLagIsMeasuredFromTheConsumedPosition()
+        {
+            var lags = PublishConsumerLag(true,
+                // exactly-once: offsets are committed through the producer, committed_offset keeps its value from the assignment
+                new PartitionStatistic { PartitionId = 0, PartitionIsDesiredByApplication = true, LastOffsetCommitted = 834, AppOffset = 1835, PartitionLastStableOffset = 1840, PartitionHighWatermarkOffset = 1840, ConsumerLag = 1006 },
+                // nothing consumed yet since the assignment
+                new PartitionStatistic { PartitionId = 1, PartitionIsDesiredByApplication = true, LastOffsetCommitted = 100, AppOffset = -1001, PartitionLastStableOffset = 150, PartitionHighWatermarkOffset = 150 },
+                // no position known
+                new PartitionStatistic { PartitionId = 2, PartitionIsDesiredByApplication = true, LastOffsetCommitted = -1001, AppOffset = -1001, PartitionLastStableOffset = 150, PartitionHighWatermarkOffset = 150 },
+                // revoked in a rebalance, librdkafka keeps its last values
+                new PartitionStatistic { PartitionId = 3, PartitionIsDesiredByApplication = false, LastOffsetCommitted = 581, AppOffset = 633, PartitionLastStableOffset = 802, PartitionHighWatermarkOffset = 802, ConsumerLag = 221 });
+
+            Assert.AreEqual(new Dictionary<string, double> { ["0"] = 5, ["1"] = 50, ["2"] = -1 }, lags);
+        }
+
+        [Test]
+        public void TestConsumerLagUsesTheHighWatermarkForReadUncommitted()
+        {
+            var lags = PublishConsumerLag(false,
+                new PartitionStatistic { PartitionId = 0, PartitionIsDesiredByApplication = true, LastOffsetCommitted = 90, AppOffset = 100, PartitionLastStableOffset = 150, PartitionHighWatermarkOffset = 200 });
+
+            Assert.AreEqual(new Dictionary<string, double> { ["0"] = 100 }, lags);
+        }
+
+        private Dictionary<string, double> PublishConsumerLag(bool readCommitted, params PartitionStatistic[] partitions)
+        {
+            var consumerStatisticsHandler = new ConsumerStatisticsHandler(
+                config.ClientId,
+                config.ApplicationId,
+                threadId,
+                readCommitted: readCommitted);
+            consumerStatisticsHandler.Register(streamMetricsRegistry);
+
+            var statistics = JsonConvert.DeserializeObject<Statistics>(jsonPayload);
+            var topic = statistics.Topics.Values.First();
+            topic.Partitions = partitions.ToDictionary(p => (int)p.PartitionId);
+            statistics.Topics = new Dictionary<string, TopicStatistic> { [topic.TopicName] = topic };
+            consumerStatisticsHandler.Publish(statistics);
+
+            return streamMetricsRegistry
+                .GetThreadScopeSensor(threadId)
+                .Single(s => s.Name.Contains(LibrdKafkaConsumerMetrics.COUNSUMER_LAG))
+                .Metrics.Values
+                .ToDictionary(m => m.Tags[LibrdKafkaBaseMetrics.PARTITION_ID_TAG], m => Convert.ToDouble(m.Value));
+        }
+
         [Test]
         public void TestRegisterProducerMetrics()
         {

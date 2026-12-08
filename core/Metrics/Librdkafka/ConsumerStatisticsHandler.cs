@@ -8,6 +8,7 @@ namespace Streamiz.Kafka.Net.Metrics.Librdkafka
     internal class ConsumerStatisticsHandler : LibrdKafkaStatisticsHandler
     {
         private readonly bool isGlobalConsumer;
+        private readonly bool readCommitted;
         
         private Sensor TotalNumberOfMessagesConsumedSensor;
         private Sensor TotalNumberOfMessageBytesConsumedSensor;
@@ -35,10 +36,12 @@ namespace Streamiz.Kafka.Net.Metrics.Librdkafka
             string clientId,
             string streamAppId,
             string threadId = null, 
-            bool isGlobalConsumer = false) 
+            bool isGlobalConsumer = false,
+            bool readCommitted = true) 
             : base(clientId, streamAppId, threadId)
         {
             this.isGlobalConsumer = isGlobalConsumer;
+            this.readCommitted = readCommitted;
         }
         
 
@@ -120,13 +123,17 @@ namespace Streamiz.Kafka.Net.Metrics.Librdkafka
             {
                 foreach (var partition in topic.Value.Partitions)
                 {
-                    LibrdKafkaSensor.ScopedLibrdKafkaSensor.Record(ConsumerLagSensor
-                        .Scoped(
-                            (LibrdKafkaBaseMetrics.TOPIC_TAG, topic.Value.TopicName),
-                            (LibrdKafkaBaseMetrics.BROKER_ID_TAG, partition.Value.BrokerId.ToString()), 
-                            (LibrdKafkaBaseMetrics.PARTITION_ID_TAG, partition.Value.PartitionId.ToString()))
-                        , !isGlobalConsumer ? partition.Value.ConsumerLag : partition.Value.ConsumerLagStored,
-                        now);
+                    // librdkafka keeps reporting partitions revoked in a rebalance, with their last values
+                    if (isGlobalConsumer || partition.Value.PartitionIsDesiredByApplication)
+                    {
+                        LibrdKafkaSensor.ScopedLibrdKafkaSensor.Record(ConsumerLagSensor
+                            .Scoped(
+                                (LibrdKafkaBaseMetrics.TOPIC_TAG, topic.Value.TopicName),
+                                (LibrdKafkaBaseMetrics.BROKER_ID_TAG, partition.Value.BrokerId.ToString()), 
+                                (LibrdKafkaBaseMetrics.PARTITION_ID_TAG, partition.Value.PartitionId.ToString()))
+                            , !isGlobalConsumer ? ConsumerLag(partition.Value) : partition.Value.ConsumerLagStored,
+                            now);
+                    }
 
                     LibrdKafkaSensor.ScopedLibrdKafkaSensor.Record(TotalNumberOfMessagesConsumedByPartitionSensor
                         .Scoped(
@@ -149,6 +156,18 @@ namespace Streamiz.Kafka.Net.Metrics.Librdkafka
             ConsumerLagSensor.RemoveOldScopeSensor(now);
             TotalNumberOfMessagesConsumedByPartitionSensor.RemoveOldScopeSensor(now);
             TotalNumberOfBytesConsumedByPartitionSensor.RemoveOldScopeSensor(now);
+        }
+
+        /// <summary>
+        /// (hi_offset or ls_offset) - max(app_offset, committed_offset), -1 when unknown.
+        /// librdkafka's consumer_lag uses committed_offset only, which never moves with exactly-once:
+        /// offsets are committed through the transactional producer, not the consumer.
+        /// </summary>
+        private long ConsumerLag(PartitionStatistic partition)
+        {
+            long end = readCommitted ? partition.PartitionLastStableOffset : partition.PartitionHighWatermarkOffset;
+            long position = Math.Max(partition.AppOffset, partition.LastOffsetCommitted);
+            return end >= 0 && position >= 0 ? Math.Max(0, end - position) : -1;
         }
 
         private void PublishBrokerStats(Dictionary<string, BrokerStatistic> statisticsBrokers)
