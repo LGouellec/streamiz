@@ -117,6 +117,10 @@ namespace Streamiz.Kafka.Net.Processors
 
         private int numIterations = 1;
         private long lastPollMs;
+        // status clocks (monotonic clock values) read by GetStatus from another thread: lastStateChangeMs under stateLock, lastPollStatusMs and lastCommit with Interlocked.
+        // lastPollMs is not used for that: it starts at 0 and serves the poll interval check of Run(), whereas lastPollStatusMs is -1 until the first poll.
+        private long lastPollStatusMs = -1;
+        private long lastStateChangeMs = MonotonicClock.CurrentMs;
 
         private readonly object stateLock = new object();
 
@@ -548,7 +552,7 @@ namespace Streamiz.Kafka.Net.Processors
                 }
                 else
                 {
-                    lastCommit = MonotonicClock.CurrentMs;
+                    Interlocked.Exchange(ref lastCommit, MonotonicClock.CurrentMs);
                 }
             }
 
@@ -582,6 +586,7 @@ namespace Streamiz.Kafka.Net.Processors
                     // Flag the failure before transitioning to PENDING_SHUTDOWN, so the failure is
                     // propagated to the client before any potentially blocking close operation (see #480)
                     IsFailed = failed;
+                    if (failed) changelogReader.FailRestorations();
                     SetState(ThreadState.PENDING_SHUTDOWN);
 
                     IsRunning = false;
@@ -606,7 +611,23 @@ namespace Streamiz.Kafka.Net.Processors
             }
             finally
             {
+                CancelPendingRestorations();
                 SetState(ThreadState.DEAD);
+            }
+        }
+
+        // The changelog reader is normally cleared by the close of the task manager. If that close throws or is abandoned,
+        // the unfinished restorations of the thread are cancelled here, so they are not reported as pending forever.
+        // Idempotent: entries already failed or cancelled are kept.
+        private void CancelPendingRestorations()
+        {
+            try
+            {
+                changelogReader.CancelRestorations();
+            }
+            catch (Exception e)
+            {
+                log.LogError(e, "{LogPrefix}Failed to cancel the pending restorations", logPrefix);
             }
         }
 
@@ -662,6 +683,7 @@ namespace Streamiz.Kafka.Net.Processors
             if (!restorationInProgress && !Manager.RebalanceInProgress)
             {
                 lastPollMs = MonotonicClock.CurrentMs;
+                Interlocked.Exchange(ref lastPollStatusMs, MonotonicClock.CurrentMs);
                 return consumer.ConsumeRecords(ts, streamConfig.MaxPollRecords);
             }
 
@@ -711,11 +733,39 @@ namespace Streamiz.Kafka.Net.Processors
                 }
 
                 State = newState;
+                lastStateChangeMs = MonotonicClock.CurrentMs;
             }
 
             StateChanged?.Invoke(this, oldState, State);
 
             return oldState;
+        }
+
+        /// <summary>
+        /// Snapshot of the thread: the state and its timestamp are read together under the state lock, which <see cref="SetState"/>
+        /// releases before it raises <see cref="StateChanged"/> (so no handler can block it), the other clocks are read atomically.
+        /// </summary>
+        /// <param name="nowMs">Current value of the monotonic clock, see <see cref="MonotonicClock.CurrentMs"/>.</param>
+        internal StreamThreadStatus GetStatus(long nowMs)
+        {
+            ThreadState state;
+            long stateChangedMs;
+
+            lock (stateLock)
+            {
+                state = State;
+                stateChangedMs = lastStateChangeMs;
+            }
+
+            long polledMs = Interlocked.Read(ref lastPollStatusMs);
+            long committedMs = Interlocked.Read(ref lastCommit);
+
+            return new StreamThreadStatus(
+                Name,
+                StatusMapping.ToPublic(state),
+                StatusMapping.Elapsed(nowMs, stateChangedMs),
+                polledMs < 0 ? null : StatusMapping.Elapsed(nowMs, polledMs),
+                StatusMapping.Elapsed(nowMs, committedMs));
         }
 
         // FOR TEST

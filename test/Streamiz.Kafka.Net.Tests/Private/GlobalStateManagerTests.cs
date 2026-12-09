@@ -29,6 +29,7 @@ namespace Streamiz.Kafka.Net.Tests.Private
         private Mock<IStreamConfig> streamConfigMock;
         private ProcessorContext context;
         private SyncKafkaSupplier mockKafkaSupplier;
+        private StatestoreRestoreManager restoreManager;
 
         private readonly string kvStoreName = "kv-store";
         private readonly string kvStoreTopic = "kv-store-topic";
@@ -75,17 +76,8 @@ namespace Streamiz.Kafka.Net.Tests.Private
             RegisterPartitionInAdminClient(kvStoreTopic);
             RegisterPartitionInAdminClient(otherStoreTopic);
 
-            stateManager = new GlobalStateManager(globalConsumer, topology,
-                adminClientMock.Object,
-                new StatestoreRestoreManager(null),
-                streamConfigMock.Object);
-
-            context = new GlobalProcessorContext(
-                streamConfigMock.Object,
-                stateManager,
-                new StreamMetricsRegistry());
-
-            stateManager.SetGlobalProcessorContext(context);
+            restoreManager = new StatestoreRestoreManager(null);
+            (stateManager, context) = CreateStateManager(globalConsumer);
         }
 
         [TearDown]
@@ -364,6 +356,158 @@ namespace Streamiz.Kafka.Net.Tests.Private
             Assert.AreEqual(9, stateManager.ChangelogOffsets[new TopicPartition("other-store-topic", 0)]);
 
             Directory.Delete(Path.Combine(streamConfigMock.Object.StateDir), true);
+        }
+
+        [Test]
+        public void RegisteredStoreIsTrackedAsRestored()
+        {
+            RestoreStoresWithTenMessagesInOtherStoreTopic();
+
+            var restorations = Restorations();
+            Assert.AreEqual(2, restorations.Count);
+
+            var otherStore = restorations.Single(r => r.StoreName == otherStoreName);
+            Assert.AreEqual(new TopicPartition(otherStoreTopic, 0), otherStore.TopicPartition);
+            Assert.AreEqual("global-thread", otherStore.ThreadName);
+            Assert.AreEqual(RestorationStatus.Restored, otherStore.Status);
+            Assert.AreEqual(9L, otherStore.CurrentOffset);
+            Assert.AreEqual(10L, otherStore.EndOffset);
+            Assert.AreEqual(0L, otherStore.RemainingRecords);
+
+            var emptyStore = restorations.Single(r => r.StoreName == kvStoreName);
+            Assert.AreEqual("global-thread", emptyStore.ThreadName);
+            Assert.AreEqual(RestorationStatus.Restored, emptyStore.Status);
+            Assert.AreEqual(0L, emptyStore.RemainingRecords);
+        }
+
+        [Test]
+        public void FailureWhileQueryingWatermarksMarksEntriesFailedAndRethrowsUnchanged()
+        {
+            var boom = new InvalidOperationException("boom");
+            var failingConsumer = new Mock<IConsumer<byte[], byte[]>>();
+            failingConsumer
+                .Setup(c => c.QueryWatermarkOffsets(It.IsAny<TopicPartition>(), It.IsAny<TimeSpan>()))
+                .Throws(boom);
+            var (failingManager, failingContext) = CreateStateManager(failingConsumer.Object);
+
+            kvStoreMock
+                .Setup(s => s.Init(failingContext, It.IsAny<IStateStore>()))
+                .Callback((ProcessorContext c, IStateStore store) => { failingManager.Register(store, (r) => { }); });
+
+            var exception = Assert.Throws<InvalidOperationException>(() => failingManager.Initialize());
+
+            Assert.AreSame(boom, exception);
+            Assert.AreEqual("boom", exception.Message);
+
+            var restoration = Restorations().Single();
+            Assert.AreEqual(kvStoreName, restoration.StoreName);
+            Assert.AreEqual("global-thread", restoration.ThreadName);
+            Assert.AreEqual(RestorationStatus.Failed, restoration.Status);
+        }
+
+        [Test]
+        public void NoPartitionsForStoreRethrowsAndLeavesNoPhantomEntry()
+        {
+            kvStoreMock
+                .Setup(s => s.Init(context, It.IsAny<IStateStore>()))
+                .Callback((ProcessorContext c, IStateStore store) => { stateManager.Register(store, (r) => { }); });
+
+            adminClientMock.Setup(client => client.GetMetadata(kvStoreTopic, It.IsAny<TimeSpan>()))
+                .Returns((Metadata) null);
+
+            var exception = Assert.Throws<StreamsException>(() => stateManager.Initialize());
+
+            Assert.AreEqual(
+                $"There are no partitions available for topic {kvStoreTopic} when initializing global store {kvStoreName}",
+                exception.Message);
+            Assert.IsEmpty(Restorations());
+        }
+
+        [Test]
+        public void FailureWhileRestoringMarksTheStoreFailedAndKeepsRestoredStoresRestored()
+        {
+            var boom = new InvalidOperationException("boom");
+
+            var exception = Assert.Throws<InvalidOperationException>(
+                () => RestoreStoresWithTenMessagesInOtherStoreTopic(r => throw boom));
+
+            Assert.AreSame(boom, exception);
+
+            var restorations = Restorations();
+            Assert.AreEqual(2, restorations.Count);
+            Assert.AreEqual(RestorationStatus.Restored, restorations.Single(r => r.StoreName == kvStoreName).Status);
+            Assert.AreEqual(RestorationStatus.Failed, restorations.Single(r => r.StoreName == otherStoreName).Status);
+        }
+
+        [Test]
+        public void CloseRemovesRestoredEntries()
+        {
+            RestoreStoresWithTenMessagesInOtherStoreTopic();
+            Assert.AreEqual(2, Restorations().Count(r => r.Status == RestorationStatus.Restored));
+
+            stateManager.Close();
+
+            Assert.IsEmpty(Restorations());
+        }
+
+        [Test]
+        public void CloseRemovesRestoredEntriesEvenWhenAStoreCloseFails()
+        {
+            RestoreStoresWithTenMessagesInOtherStoreTopic();
+            Assert.AreEqual(2, Restorations().Count(r => r.Status == RestorationStatus.Restored));
+            kvStoreMock.Setup(x => x.Close()).Throws(new ProcessorStateException("boom!"));
+
+            Assert.Throws<ProcessorStateException>(() => stateManager.Close());
+
+            Assert.IsEmpty(Restorations());
+        }
+
+        private IReadOnlyList<RestorationInfo> Restorations()
+            => restoreManager.Tracker.Snapshot(MonotonicClock.CurrentMs);
+
+        private void RestoreStoresWithTenMessagesInOtherStoreTopic(
+            Action<ConsumeResult<byte[], byte[]>> otherStoreCallback = null)
+        {
+            var serdes = new StringSerDes();
+
+            byte[] GetBytes(string content)
+                => serdes.Serialize(content, SerializationContext.Empty);
+
+            kvStoreMock
+                .Setup(s => s.Init(context, It.IsAny<IStateStore>()))
+                .Callback((ProcessorContext c, IStateStore store) => { stateManager.Register(store, (r) => { }); });
+
+            otherStoreMock
+                .Setup(s => s.Init(context, It.IsAny<IStateStore>()))
+                .Callback((ProcessorContext c, IStateStore store) => { stateManager.Register(store, otherStoreCallback ?? (r => { })); });
+
+            var producer = mockKafkaSupplier.GetProducer(new ProducerConfig());
+            for (int i = 0; i < 10; ++i)
+                producer.Produce(otherStoreTopic,
+                    new Message<byte[], byte[]>()
+                    {
+                        Key = GetBytes($"key{i}"),
+                        Value = GetBytes($"value{i}")
+                    });
+
+            stateManager.Initialize();
+        }
+
+        private (GlobalStateManager manager, ProcessorContext context) CreateStateManager(IConsumer<byte[], byte[]> consumer)
+        {
+            var manager = new GlobalStateManager(consumer, topology,
+                adminClientMock.Object,
+                restoreManager,
+                streamConfigMock.Object,
+                threadName: "global-thread");
+
+            var globalContext = new GlobalProcessorContext(
+                streamConfigMock.Object,
+                manager,
+                new StreamMetricsRegistry());
+
+            manager.SetGlobalProcessorContext(globalContext);
+            return (manager, globalContext);
         }
 
         private Mock<T> CreateMockStore<T>(string name, bool isOpen = true) where T : class, IStateStore

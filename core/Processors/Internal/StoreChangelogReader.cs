@@ -95,6 +95,8 @@ namespace Streamiz.Kafka.Net.Processors.Internal
 
         public void Clear()
         {
+            CancelRestorations();
+
             foreach (var metadata in changelogs.Values)
                 metadata.BufferedRecords.Clear();
 
@@ -104,6 +106,12 @@ namespace Streamiz.Kafka.Net.Processors.Internal
             restoreConsumer.Unsubscribe();
             restoreConsumer.Dispose();
         }
+
+        public void FailRestorations()
+            => statestoreRestoreManager?.Tracker.Fail(threadId);
+
+        public void CancelRestorations()
+            => statestoreRestoreManager?.Tracker.CancelAll(threadId);
 
         public void Register(TopicPartition topicPartition, ProcessorStateManager processorStateManager)
         {
@@ -127,6 +135,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                 };
 
                 changelogs.Add(topicPartition, changelogMetadata);
+                statestoreRestoreManager?.Tracker.Register(threadId, storeMetadata.Store.Name, topicPartition);
             }
         }
 
@@ -171,6 +180,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                         revokedPartitions.Add(part);
 
                     metadata.BufferedRecords.Clear();
+                    statestoreRestoreManager?.Tracker.Cancel(threadId, metadata.StoreMetadata.Store.Name, part);
                     changelogs.Remove(part);
                 }
                 else
@@ -340,6 +350,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                             $"Offset is initialized at offset beginning {endOffsets[metadata.StoreMetadata.ChangelogTopicPartition].Item1}");
 
                         metadata.StoreMetadata.Offset = endOffsets[metadata.StoreMetadata.ChangelogTopicPartition].Item1;
+                        metadata.StoreMetadata.OffsetIsNextToRead = true;
                     }
                 }
             }
@@ -370,8 +381,8 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                         tpo.TopicPartition,
                         clm.StoreMetadata.Store.Name,
                         tpo.Offset.Value,
-                        clm.RestoreEndOffset.Value
-                        ));
+                        clm.RestoreEndOffset.Value,
+                        clm.StoreMetadata.OffsetIsNextToRead ? tpo.Offset.Value - 1 : (long?) null));
             }
         }
 

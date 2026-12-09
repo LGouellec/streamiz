@@ -114,6 +114,7 @@ namespace Streamiz.Kafka.Net.Processors
         private readonly IGlobalStateMaintainer globalStateMaintainer;
         private readonly StreamMetricsRegistry metricsRegistry;
         private long lastMetrics = MonotonicClock.CurrentMs; // monotonic clock value (see MonotonicClock)
+        private long lastStateChangeMs = MonotonicClock.CurrentMs; // monotonic clock value (see MonotonicClock), guarded by stateLock
 
         public GlobalStreamThread(string threadClientId,
             IConsumer<byte[], byte[]> globalConsumer,
@@ -257,9 +258,32 @@ namespace Streamiz.Kafka.Net.Processors
                 }
 
                 State = newState;
+                lastStateChangeMs = MonotonicClock.CurrentMs;
             }
 
             StateChanged?.Invoke(this, oldState, State);
+        }
+
+        /// <summary>
+        /// Snapshot of the thread: the state and its timestamp are read together under the state lock, which <see cref="SetState"/>
+        /// releases before it raises <see cref="StateChanged"/> (so no handler can block it).
+        /// </summary>
+        /// <param name="nowMs">Current value of the monotonic clock, see <see cref="MonotonicClock.CurrentMs"/>.</param>
+        internal GlobalStreamThreadStatus GetStatus(long nowMs)
+        {
+            GlobalThreadState state;
+            long stateChangedMs;
+
+            lock (stateLock)
+            {
+                state = State;
+                stateChangedMs = lastStateChangeMs;
+            }
+
+            return new GlobalStreamThreadStatus(
+                threadClientId,
+                StatusMapping.ToPublic(state),
+                StatusMapping.Elapsed(nowMs, stateChangedMs));
         }
 
         #region IDisposable

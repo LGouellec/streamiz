@@ -29,6 +29,7 @@ namespace Streamiz.Kafka.Net.Tests.Private
         private ProcessorStateManager stateMgr;
         private ProcessorContext context;
         private IConsumer<byte[], byte[]> restoreConsumer;
+        private StatestoreRestoreManager restoreManager;
 
         private Message<byte[], byte[]> CreateMessage(string topic, string key, string value)
         {
@@ -64,8 +65,9 @@ namespace Streamiz.Kafka.Net.Tests.Private
             };
 
             store = new RocksDbKeyValueStore("store", "rocksdb");
+            restoreManager = new StatestoreRestoreManager(null);
             storeChangelogReader =
-                new StoreChangelogReader(config, restoreConsumer, "thread-0", new StatestoreRestoreManager(null), new StreamMetricsRegistry());
+                new StoreChangelogReader(config, restoreConsumer, "thread-0", restoreManager, new StreamMetricsRegistry());
             stateMgr = new ProcessorStateManager(
                 id,
                 topicPart.ToSingle(),
@@ -399,6 +401,149 @@ namespace Streamiz.Kafka.Net.Tests.Private
 
             Assert.AreEqual(0, metadata.BufferedRecords.Count);
             Assert.AreEqual(0, metadata.BufferedLimit);
+        }
+
+        private IReadOnlyList<RestorationInfo> Restorations()
+            => restoreManager.Tracker.Snapshot(MonotonicClock.CurrentMs);
+
+        [Test]
+        public void RegisteredChangelogIsTrackedAsNotStarted()
+        {
+            var restoration = Restorations().Single();
+
+            Assert.AreEqual("store", restoration.StoreName);
+            Assert.AreEqual(new TopicPartition(changelogTopic, 0), restoration.TopicPartition);
+            Assert.AreEqual("thread-0", restoration.ThreadName);
+            Assert.AreEqual(RestorationStatus.NotStarted, restoration.Status);
+        }
+
+        [Test]
+        public void CompletedRestorationIsTrackedAsRestored()
+        {
+            storeChangelogReader.Restore();
+
+            var restoration = Restorations().Single();
+
+            Assert.AreEqual(RestorationStatus.Restored, restoration.Status);
+            Assert.AreEqual(2L, restoration.EndOffset);
+            Assert.AreEqual(0L, restoration.RemainingRecords);
+            Assert.AreEqual(1L, restoration.CurrentOffset);
+        }
+
+        [Test]
+        public void UnregisteringARestoredChangelogRemovesTheEntry()
+        {
+            storeChangelogReader.Restore();
+
+            storeChangelogReader.Unregister(new TopicPartition(changelogTopic, 0).ToSingle());
+
+            Assert.IsEmpty(Restorations());
+        }
+
+        [Test]
+        public void UnregisteringAPendingChangelogMarksItCancelled()
+        {
+            storeChangelogReader.Unregister(new TopicPartition(changelogTopic, 0).ToSingle());
+
+            Assert.AreEqual(RestorationStatus.Cancelled, Restorations().Single().Status);
+        }
+
+        [Test]
+        public void FailRestorationsMarksPendingEntriesFailed()
+        {
+            storeChangelogReader.FailRestorations();
+
+            Assert.AreEqual(RestorationStatus.Failed, Restorations().Single().Status);
+        }
+
+        [Test]
+        public void ClearMarksPendingEntriesCancelled()
+        {
+            storeChangelogReader.Clear();
+
+            var restoration = Restorations().Single();
+            Assert.AreEqual(RestorationStatus.Cancelled, restoration.Status);
+            Assert.AreEqual("thread-0", restoration.ThreadName);
+        }
+
+        [Test]
+        public void ClearRemovesRestoredEntries()
+        {
+            storeChangelogReader.Restore();
+
+            storeChangelogReader.Clear();
+
+            Assert.IsEmpty(Restorations());
+        }
+
+        private StoreChangelogReader ReaderWithWatermarks(long low, long high)
+        {
+            var consumer = new Mock<IConsumer<byte[], byte[]>>();
+            consumer.Setup(c => c.QueryWatermarkOffsets(It.IsAny<TopicPartition>(), It.IsAny<TimeSpan>()))
+                .Returns(new WatermarkOffsets(low, high));
+            consumer.Setup(c => c.Assignment).Returns(new List<TopicPartition>());
+
+            var reader = new StoreChangelogReader(config, consumer.Object, "thread-0", restoreManager, new StreamMetricsRegistry());
+            reader.Register(new TopicPartition(changelogTopic, 0), stateMgr);
+            return reader;
+        }
+
+        [Test]
+        public void CheckpointBelowLowWatermarkCountsTheFirstRecordAsRemaining()
+        {
+            // records 5..9 are in the changelog, the checkpoint (2) is no longer there: 5 records to restore
+            stateMgr.GetStoreMetadata(new TopicPartition(changelogTopic, 0)).Offset = 2;
+            var reader = ReaderWithWatermarks(5, 10);
+
+            reader.Restore();
+
+            var restoration = Restorations().Single(r => r.Status == RestorationStatus.Restoring);
+            Assert.AreEqual(10L, restoration.EndOffset);
+            Assert.AreEqual(4L, restoration.CurrentOffset);
+            Assert.AreEqual(5L, restoration.RemainingRecords);
+        }
+
+        [TestCase(6L, 3L)]
+        [TestCase(8L, 1L)]
+        public void CheckpointFileOffsetIsTheNextRecordToRestore(long lastRestored, long expectedRemaining)
+        {
+            // the checkpoint file stores lastRestored + 1, the next record to read; records 5..9 are in the changelog
+            var storeMetadata = stateMgr.GetStoreMetadata(new TopicPartition(changelogTopic, 0));
+            storeMetadata.Offset = lastRestored;
+            stateMgr.Checkpoint();
+            storeMetadata.Offset = null;
+            stateMgr.InitializeOffsetsFromCheckpoint();
+            var reader = ReaderWithWatermarks(5, 10);
+
+            reader.Restore();
+
+            var restoration = Restorations().Single(r => r.Status == RestorationStatus.Restoring);
+            Assert.AreEqual(lastRestored, restoration.CurrentOffset);
+            Assert.AreEqual(expectedRemaining, restoration.RemainingRecords);
+        }
+
+        [Test]
+        public void RecycledStoreOffsetIsTheLastRestoredRecord()
+        {
+            // recycled store: its offset (6) is the last restored record; records 5..9 are in the changelog, 3 records to restore
+            stateMgr.GetStoreMetadata(new TopicPartition(changelogTopic, 0)).Offset = 6;
+            var reader = ReaderWithWatermarks(5, 10);
+
+            reader.Restore();
+
+            var restoration = Restorations().Single(r => r.Status == RestorationStatus.Restoring);
+            Assert.AreEqual(6L, restoration.CurrentOffset);
+            Assert.AreEqual(3L, restoration.RemainingRecords);
+        }
+
+        [Test]
+        public void FailRestorationsKeepsRestoredEntries()
+        {
+            storeChangelogReader.Restore();
+
+            storeChangelogReader.FailRestorations();
+
+            Assert.AreEqual(RestorationStatus.Restored, Restorations().Single().Status);
         }
     }
 }
