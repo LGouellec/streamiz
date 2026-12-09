@@ -21,6 +21,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
         private readonly ProcessorTopology topology;
         private readonly IAdminClient adminClient;
         private readonly StatestoreRestoreManager statestoreRestoreManager;
+        private readonly string threadName;
         private readonly IStreamConfig config;
         private IOffsetCheckpointManager offsetCheckpointManager;
         private readonly List<string> globalNonPersistentStateStores = new();
@@ -35,13 +36,15 @@ namespace Streamiz.Kafka.Net.Processors.Internal
             ProcessorTopology topology,
             IAdminClient adminClient,
             StatestoreRestoreManager statestoreRestoreManager,
-            IStreamConfig config)
+            IStreamConfig config,
+            string threadName = null)
         {
             this.globalConsumer = globalConsumer;
             this.topology = topology;
             this.adminClient = adminClient;
             this.statestoreRestoreManager = statestoreRestoreManager;
             this.config = config;
+            this.threadName = threadName;
             storesToTopic = this.topology.StoresToTopics;
                             
             foreach(var store in this.topology.GlobalStateStores.Values)
@@ -71,6 +74,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
 
         public void Close()
         {
+            statestoreRestoreManager?.Tracker.CancelAll(threadName);
             log.LogDebug("Closing global state manager");
             var closeFailed = new StringBuilder();
             foreach (var entry in globalStores)
@@ -171,44 +175,55 @@ namespace Streamiz.Kafka.Net.Processors.Internal
         {
             log.LogInformation($"Restoring state for global store {store.Name}");
             var topicPartitions = TopicPartitionsForStore(store).ToList();
-            var highWatermarks = OffsetsChangelogs(topicPartitions);
-            
+            foreach (var topicPartition in topicPartitions)
+                statestoreRestoreManager?.Tracker.Register(threadName, store.Name, topicPartition);
+
             try
             {
-                if (topology.StoreNameToReprocessOnRestore.TryGetValue(store.Name, out (NodeFactory, ISerDes, ISerDes) item )) // must reprocess messages
-                { 
-                    // Initialize processor + serdes
-                    var processor = item.Item1.Build();
-                    processor.Key = item.Item2;
-                    processor.Value = item.Item3;
-                    
-                    processor.Init(context);
+                var highWatermarks = OffsetsChangelogs(topicPartitions);
 
-                    RestoreState((record) =>
-                        {
-                            context.SetRecordMetaData(record);
-                            if (record.Message.Key != null)
-                                processor.Process(record);
-                        },
-                        topicPartitions,
-                        highWatermarks,
-                        r => r,
-                        store.Name);
-                }
-                else
+                try
                 {
-                    RestoreState(
-                        callback,
-                        topicPartitions,
-                        highWatermarks,
-                        StateManagerTools.ConverterForStore(store),
-                        store.Name);
+                    if (topology.StoreNameToReprocessOnRestore.TryGetValue(store.Name, out (NodeFactory, ISerDes, ISerDes) item )) // must reprocess messages
+                    {
+                        // Initialize processor + serdes
+                        var processor = item.Item1.Build();
+                        processor.Key = item.Item2;
+                        processor.Value = item.Item3;
+
+                        processor.Init(context);
+
+                        RestoreState((record) =>
+                            {
+                                context.SetRecordMetaData(record);
+                                if (record.Message.Key != null)
+                                    processor.Process(record);
+                            },
+                            topicPartitions,
+                            highWatermarks,
+                            r => r,
+                            store.Name);
+                    }
+                    else
+                    {
+                        RestoreState(
+                            callback,
+                            topicPartitions,
+                            highWatermarks,
+                            StateManagerTools.ConverterForStore(store),
+                            store.Name);
+                    }
+                }
+                finally
+                {
+                    globalConsumer.Unassign();
+                    log.LogInformation($"Global store {store.Name} is completely restored");
                 }
             }
-            finally
+            catch (Exception)
             {
-                globalConsumer.Unassign();
-                log.LogInformation($"Global store {store.Name} is completely restored");
+                statestoreRestoreManager?.Tracker.Fail(threadName, store.Name);
+                throw;
             }
         }
 

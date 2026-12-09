@@ -670,6 +670,222 @@ All the following metrics have a recording level of `DEBUG`.
 | :---             |    :----:   |          ---: |
 | <span style="color: #06389C; font-weight: bold;">active-buffer-count</span>        | The count of buffered records that are polled from consumer and not yet processed for this active task        | thread_id,task_id  |
 
+## Health and status
+
+Streamiz exposes facts, not verdicts. `KafkaStream.GetStatus()` returns a new immutable `KafkaStreamStatus` snapshot : the state of the client, of each stream thread and of the global thread, and the restoration of the state stores. Streamiz does not provide any health check : your application decides what is healthy (see the examples below).
+
+`GetStatus()` can be called from any thread, before `StartAsync` (the stream threads are `Created`), after `Dispose` (a started client is then `NOT_RUNNING` and its stream threads are `Dead`) and from inside the `StateChanged` and `StreamThreadStateChanged` handlers. It never throws and never waits for a handler or for Kafka (everything is read from memory); the locks it takes are held for a few instructions (a state transition logs one line under them). The snapshot is not atomic : the client state, each thread and the restorations are captured a few microseconds apart.
+
+### Reading the status
+
+```csharp
+using System;
+using System.Linq;
+using Streamiz.Kafka.Net;
+
+var stream = new KafkaStream(topology, config);
+await stream.StartAsync();
+
+KafkaStreamStatus status = stream.GetStatus();
+Console.WriteLine($"Client {status.State}, stream threads {status.AliveStreamThreads}/{status.ExpectedStreamThreads}, stores restored : {status.AreStoresRestored}");
+
+foreach (StreamThreadStatus thread in status.StreamThreads)
+    Console.WriteLine($"{thread.Name} : {thread.State}, last state change {thread.SinceLastStateChange} ago, last poll {thread.SinceLastPoll} ago, last commit {thread.SinceLastCommit} ago");
+
+foreach (RestorationInfo restoration in status.Restorations.Where(r => r.Status == RestorationStatus.Restoring))
+    Console.WriteLine($"{restoration.StoreName} {restoration.TopicPartition} : {restoration.RemainingRecords} records left");
+```
+
+### Status reference
+
+Durations are measured on a monotonic clock and are never negative. Collections are never `null` and never modified after the snapshot is taken.
+
+**`KafkaStreamStatus`**, returned by `GetStatus()`
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `State` | `KafkaStream.State` | State of the client, the one notified by `StateChanged`. |
+| `StreamThreads` | `IReadOnlyList<StreamThreadStatus>` | Status of each stream thread. |
+| `GlobalThread` | `GlobalStreamThreadStatus` | Status of the global stream thread, `null` if the topology has no global store. |
+| `ExpectedStreamThreads` | `int` | Number of stream threads of the client (`NumStreamThreads`), `0` if the topology has no sub-topology. |
+| `AliveStreamThreads` | `int` | Number of stream threads that are neither `Dead` nor `PendingShutdown`. |
+| `Restorations` | `IReadOnlyList<RestorationInfo>` | Restorations of the state stores, including the global stores. |
+| `AreStoresRestored` | `bool` | `true` if no restoration is `NotStarted`, `Restoring` or `Failed`. |
+
+**`StreamThreadStatus`**, one per item of `StreamThreads`
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `Name` | `string` | Name of the stream thread. |
+| `State` | `StreamThreadState` | State of the stream thread. |
+| `SinceLastStateChange` | `TimeSpan` | Time since the last state change, or since the creation of the thread. A repeated rebalance state (`PartitionsRevoked` after `PartitionsRevoked`, `PartitionsAssigned` after `PartitionsAssigned`) restarts it too. |
+| `SinceLastPoll` | `TimeSpan?` | Time since the start of the last poll of the main consumer, `null` if the thread never polled. |
+| `SinceLastCommit` | `TimeSpan` | Time since the last commit round that completed, or since the creation of the thread. A round skipped because of a rebalance does not count, a round counts even if no task had anything to commit. |
+
+**`GlobalStreamThreadStatus`**, `GlobalThread`
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `Name` | `string` | Name of the global stream thread. |
+| `State` | `GlobalStreamThreadState` | State of the global stream thread. |
+| `SinceLastStateChange` | `TimeSpan` | Time since the last state change, or since the creation of the thread. |
+
+**`RestorationInfo`**, one per state store partition in `Restorations`
+
+| Property | Type | Meaning |
+| :--- | :--- | :--- |
+| `StoreName` | `string` | Name of the state store. |
+| `TopicPartition` | `Confluent.Kafka.TopicPartition` | Partition of the changelog topic being restored (for a global store, partition of its source topic). |
+| `ThreadName` | `string` | Name of the stream thread that owns the restoration (the global stream thread for a global store). |
+| `Status` | `RestorationStatus` | Status of the restoration. |
+| `CurrentOffset` | `long?` | Last restored offset (inclusive), `null` if not known yet. |
+| `EndOffset` | `long?` | End offset of the restoration, i.e. the high watermark of the partition (exclusive), `null` if not known yet. |
+| `RemainingRecords` | `long?` | Upper bound of the number of records left to restore. |
+| `SinceLastProgress` | `TimeSpan` | Time since the last change of the entry (registration, start, batch, end, failure or cancellation). A high value while `Restoring` reveals a stalled restoration. |
+
+**`StreamThreadState`**
+
+| Value | Meaning |
+| :--- | :--- |
+| `Created` | The thread is created but not started yet. |
+| `Starting` | The thread is starting and has not received its first partitions assignment yet. |
+| `PartitionsRevoked` | The partitions of the thread were revoked, a rebalance is in progress. |
+| `PartitionsAssigned` | Partitions are assigned to the thread, which restores its state stores before it starts processing. |
+| `Running` | The thread is processing records. |
+| `PendingShutdown` | The thread is shutting down, it is not counted as alive. |
+| `Dead` | The thread is stopped, it is not counted as alive. |
+
+**`GlobalStreamThreadState`**
+
+| Value | Meaning |
+| :--- | :--- |
+| `Created` | The thread does not consume its global topics yet : its global stores are initialized and restored in this state. |
+| `Running` | The thread consumes its global topics and keeps its global stores up to date. |
+| `PendingShutdown` | The thread is shutting down. |
+| `Dead` | The thread is stopped. The client is then `ERROR`, unless it was closed. |
+
+**`RestorationStatus`**
+
+| Value | Meaning |
+| :--- | :--- |
+| `NotStarted` | The restoration is registered but not started yet. |
+| `Restoring` | The state store is being restored from its changelog topic. |
+| `Restored` | The restoration is complete. The entry disappears when the partition is unregistered. |
+| `Failed` | The restoration was interrupted by an error that stopped its thread, or the restoration of a global store failed. The entry stays visible until the partition is registered again. |
+| `Cancelled` | The partition was revoked or the thread was closed before the end of the restoration : nothing is left to restore for this thread. The entry stays visible until the partition is registered again. |
+
+### Semantics
+
+- `AliveStreamThreads` counts the stream threads that are neither `Dead` nor `PendingShutdown` (so `Created` and `Starting` threads count as alive). `ExpectedStreamThreads` is the number of stream threads of this client : `0` when the topology only has global tables. `GlobalThread` is `null` when the topology has no global store.
+- One dead stream thread among several does not put the client in the `ERROR` state. The client goes to `ERROR` when all the stream threads are dead (or shutting down after a failure), when the global stream thread dies, or when `StartAsync` cannot create the internal topics. To detect a lost thread, compare `AliveStreamThreads` with `ExpectedStreamThreads`.
+- `AreStoresRestored` is `false` as soon as one restoration is `NotStarted`, `Restoring` or `Failed`. A `Cancelled` restoration (partition revoked or thread closed : nothing is left to restore) does not block it. It is `true` as long as no restoration blocks it, so also before any restoration is registered (stateless topology, client not started yet, before the first assignment) and between the restoration of two global stores (the next one is not registered yet) : a readiness rule must also test `State`.
+- `RemainingRecords` is an upper bound : `0` if the restoration is `Restored`, `null` if `EndOffset` is unknown, `max(EndOffset - 1 - (CurrentOffset ?? -1), 0)` otherwise. The offsets between `CurrentOffset` and `EndOffset` can hold no record (log compaction, transaction markers).
+- `SinceLastPoll` is `null` until the thread has started its first poll of the main consumer. A thread that is `Created` or `Starting` can still show `null`, so a health rule must not read this `null` as a stall. It also keeps growing while a thread restores a state store or while a rebalance is in progress, because the main consumer is not polled then : to detect a stalled restoration, use `RestorationInfo.SinceLastProgress`, not `SinceLastPoll`.
+- `Failed` appears only when an error stops the stream thread that owns an unfinished restoration (a normal close gives `Cancelled`), or when the restoration of a global store fails. It stays visible until that partition is registered again (next assignment) : for a global store, for the lifetime of the client.
+- Each restoration carries the name of the thread that owns it (`ThreadName`) : the stream thread, or the global stream thread for a global store.
+
+### Being notified of thread state changes
+
+`KafkaStream.StreamThreadStateChanged` is raised each time a stream thread changes its state, so you do not have to poll `GetStatus()`. A handler is a `StreamThreadStateListener(string threadName, StreamThreadState oldState, StreamThreadState newState)` :
+
+```csharp
+stream.StreamThreadStateChanged += (threadName, oldState, newState) =>
+    logger.LogInformation("Stream thread {ThreadName} : {OldState} -> {NewState}", threadName, oldState, newState);
+```
+
+- It is raised for the stream threads only : the global stream thread is not covered (its death puts the client in the `ERROR` state, see `StateChanged`), nor is the external stream thread.
+- Handlers run synchronously on the thread that changes the state (usually the stream thread itself), so they must be short : a blocking handler blocks that thread. An exception thrown by a handler is logged and swallowed : it does not affect the thread or the client, and the other handlers are still called for that transition.
+- When a transition also changes the state of the client, the client `StateChanged` is raised first, so `GetStatus()` called from the handler already sees the new client state. Unlike the handlers of `StreamThreadStateChanged`, an exception thrown by a `StateChanged` handler is not swallowed : it propagates to the thread that changes the state, and `StreamThreadStateChanged` is then not raised for that transition.
+- The ordering is best-effort if two transitions of a thread ever overlap : an intermediate transition can then be reported with a more recent new state (today the transitions of a thread are sequential).
+
+### Health checks with ASP.NET Core
+
+Two `IHealthCheck` implementations over a `KafkaStream` injected by the dependency injection container. The rules are examples : adapt them to your application. Liveness : the client is not in the `ERROR` state, every expected stream thread is alive, no restoration is `Failed` and no restoration is stalled (`Restoring` without progress for longer than a threshold). Readiness : the client is `RUNNING` and its stores are restored.
+
+```csharp
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Streamiz.Kafka.Net;
+
+public class StreamizLivenessCheck : IHealthCheck
+{
+    private static readonly TimeSpan StalledRestorationThreshold = TimeSpan.FromMinutes(5);
+    private readonly KafkaStream stream;
+
+    public StreamizLivenessCheck(KafkaStream stream) => this.stream = stream;
+
+    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        var status = stream.GetStatus();
+        var failed = status.Restorations
+            .Where(r => r.Status == RestorationStatus.Failed)
+            .Select(r => $"{r.StoreName}/{r.TopicPartition}")
+            .ToList();
+        var stalled = status.Restorations
+            .Where(r => r.Status == RestorationStatus.Restoring && r.SinceLastProgress > StalledRestorationThreshold)
+            .Select(r => $"{r.StoreName}/{r.TopicPartition}")
+            .ToList();
+
+        var healthy = status.State != KafkaStream.State.ERROR
+                      && status.AliveStreamThreads == status.ExpectedStreamThreads
+                      && failed.Count == 0
+                      && stalled.Count == 0;
+
+        return Task.FromResult(healthy
+            ? HealthCheckResult.Healthy()
+            : HealthCheckResult.Unhealthy(
+                $"State {status.State}, alive stream threads {status.AliveStreamThreads}/{status.ExpectedStreamThreads}, failed restorations [{string.Join(", ", failed)}], stalled restorations [{string.Join(", ", stalled)}]"));
+    }
+}
+
+public class StreamizReadinessCheck : IHealthCheck
+{
+    private readonly KafkaStream stream;
+
+    public StreamizReadinessCheck(KafkaStream stream) => this.stream = stream;
+
+    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        var status = stream.GetStatus();
+        var ready = status.State == KafkaStream.State.RUNNING && status.AreStoresRestored;
+
+        return Task.FromResult(ready
+            ? HealthCheckResult.Healthy()
+            : HealthCheckResult.Unhealthy($"State {status.State}, stores restored : {status.AreStoresRestored}"));
+    }
+}
+```
+
+Register the `KafkaStream` and the checks, tag each check and map one endpoint per tag :
+
+```csharp
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddSingleton(kafkaStream); // your KafkaStream, started with StartAsync
+builder.Services.AddHealthChecks()
+    .AddCheck<StreamizLivenessCheck>("streamiz-liveness", tags: new[] { "live" })
+    .AddCheck<StreamizReadinessCheck>("streamiz-readiness", tags: new[] { "ready" });
+
+var app = builder.Build();
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = check => check.Tags.Contains("live") });
+app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
+
+app.Run();
+```
+
+The liveness check does not fail during a rebalance or a long restoration that makes progress (the client is `REBALANCING` and a stream thread is `PartitionsAssigned`, but no thread is dead, no restoration failed and each batch restored resets `SinceLastProgress`), so an orchestrator does not kill a pod that is restoring its state stores. It fails if a restoration makes no progress for longer than the threshold (broker unreachable, stuck consumer) : choose a threshold well above the restore consumer timeouts. The readiness check fails while the client is rebalancing, starting or restoring. While the client is being closed, its stream threads stop being alive and the liveness check reports `Unhealthy` : this is expected.
+
+### Known limitations
+
+- If a global store fails to initialize (the exception is thrown by `StartAsync`), or if the flush of the global stores fails at shutdown, the rows of the global stores can be stale : stores that were restored stay `Restored`, so `AreStoresRestored` can be `true` although the global stream thread never started or is stopped. Always evaluate `State` (and `GlobalThread.State`) first, as the readiness check above does with `RUNNING`.
+- `GetStatus()` during a rebalance is safe (it does not wait for the rebalance) but reflects the state at that instant : the restoration of a partition being revoked is still listed `Restoring` or `NotStarted` until its task is closed, and `Cancelled` a moment later.
+
 ## Distributed tracing
 
 Streamiz emits [`System.Diagnostics.Activity`](https://learn.microsoft.com/dotnet/core/diagnostics/distributed-tracing) spans through an `ActivitySource` named `Streamiz.Kafka.Net` (`StreamizInstrumentation.ActivitySourceName`). Tracing is opt-in : as long as no listener is subscribed to this source, nothing is created and record headers are forwarded untouched.

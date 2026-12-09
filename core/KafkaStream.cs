@@ -34,6 +34,14 @@ namespace Streamiz.Kafka.Net
     /// <param name="oldState">previous statenew</param>
     /// <param name="newState">new state</param>
     public delegate void StateListener(KafkaStream.State oldState, KafkaStream.State newState);
+
+    /// <summary>
+    /// Listen to the state changes of the stream threads of a <see cref="KafkaStream"/>, see <see cref="KafkaStream.StreamThreadStateChanged"/>.
+    /// </summary>
+    /// <param name="threadName">name of the stream thread that changed its state, see <see cref="StreamThreadStatus.Name"/></param>
+    /// <param name="oldState">previous state of the stream thread</param>
+    /// <param name="newState">new state of the stream thread</param>
+    public delegate void StreamThreadStateListener(string threadName, StreamThreadState oldState, StreamThreadState newState);
     
     /// <summary>
     /// Listen when a store begin hist restoration
@@ -301,6 +309,31 @@ namespace Streamiz.Kafka.Net
         /// An app can subscribe to <see cref="StateListener"/> and he is notified when state changes.
         /// </summary>
         public event StateListener StateChanged;
+
+        /// <summary>
+        /// An app can subscribe to <see cref="StreamThreadStateListener"/> to be notified each time a stream thread changes its state,
+        /// instead of polling <see cref="GetStatus()"/>.
+        /// <para>
+        /// It is raised for the stream threads only: neither for the global stream thread (its death puts the client in the
+        /// <see cref="KafkaStream.State.ERROR"/> state, see <see cref="StateChanged"/>), nor for the external stream thread.
+        /// </para>
+        /// <para>
+        /// The handler is called synchronously on the thread that changes the state (usually the stream thread itself),
+        /// so it must be short: a blocking handler blocks that thread.
+        /// An exception thrown by a handler is logged and swallowed: the other handlers are still called for that transition.
+        /// </para>
+        /// <para>
+        /// When a transition of a stream thread changes the state of the client too, <see cref="StateChanged"/> is raised before this
+        /// event, so a handler that calls <see cref="GetStatus()"/> reads the new client state. Unlike the handlers of this event, an
+        /// exception thrown by a <see cref="StateChanged"/> handler is not swallowed: it propagates to the thread that changes the
+        /// state, and this event is then not raised for that transition.
+        /// </para>
+        /// <para>
+        /// The ordering is best-effort: the stream thread notifies the new state it reads again after it released its own lock,
+        /// so if two transitions of a thread overlap, an intermediate transition can be reported with a more recent new state.
+        /// </para>
+        /// </summary>
+        public event StreamThreadStateListener StreamThreadStateChanged;
         
         public event OnRestoreStartListener OnRestoreStartEvent;
         public event OnRestoreEndListener OnRestoreEndEvent;
@@ -474,6 +507,14 @@ namespace Streamiz.Kafka.Net
                 t.StateChanged += manager.OnChange;
             }
 
+            // plugged after the state manager, so the client state is already up to date when the handlers of the event run.
+            // Directly on the threads and not through the state manager: it holds a static lock while the client handlers run
+            foreach (var t in threads.OfType<StreamThread>())
+            {
+                t.StateChanged += (thread, oldState, newState) =>
+                    RaiseStreamThreadStateChanged(thread.Name, (ThreadState)oldState, (ThreadState)newState);
+            }
+
             var globalStateStoreProvider = new GlobalStateStoreProvider(topology.Builder.GlobalStateStores);
             queryableStoreProvider = new QueryableStoreProvider(stateStoreProviders, globalStateStoreProvider);
 
@@ -635,6 +676,44 @@ namespace Streamiz.Kafka.Net
         public TopologyModel DescribeTopology()
             => topology.Builder.DescribeModel();
 
+        /// <summary>
+        /// Returns a read-only snapshot of this client: its <see cref="KafkaStream.State"/>, the status of its stream threads
+        /// and of its global stream thread, and the restoration of its state stores.
+        /// Streamiz does not provide any health check: the snapshot only exposes facts, see <see cref="KafkaStreamStatus"/>.
+        /// <para>
+        /// This method never throws and never waits for a handler: it does not call Kafka (everything is read from memory) and it
+        /// only takes locks held for a few instructions (a state transition logs one line under them), never while a handler of
+        /// <see cref="StateChanged"/> or <see cref="StreamThreadStateChanged"/> runs. It can be called from any thread, including
+        /// from those handlers, before <see cref="StartAsync(CancellationToken?)"/> (the stream threads are then
+        /// <see cref="StreamThreadState.Created"/>) and after <see cref="Dispose"/>.
+        /// </para>
+        /// <para>
+        /// The snapshot is not atomic: the client state, each thread and the restorations are captured a few microseconds apart.
+        /// </para>
+        /// </summary>
+        /// <returns>a snapshot of this client, never <c>null</c> and never modified afterwards</returns>
+        public KafkaStreamStatus GetStatus()
+            => GetStatus(MonotonicClock.CurrentMs);
+
+        // nowMs is a value of the monotonic clock: tests give their own to get deterministic durations
+        internal KafkaStreamStatus GetStatus(long nowMs)
+        {
+            State state;
+            lock (stateLock)
+            {
+                state = StreamState;
+            }
+
+            var streamThreads = threads
+                .OfType<StreamThread>()
+                .Select(t => t.GetStatus(nowMs))
+                .ToList();
+            var globalThread = globalStreamThread?.GetStatus(nowMs);
+            var restorations = statestoreRestoreManager.Tracker.Snapshot(nowMs);
+
+            return new KafkaStreamStatus(state, streamThreads, globalThread, threads.Length, restorations);
+        }
+
         #region Privates
 
         /// <summary>
@@ -686,6 +765,28 @@ namespace Streamiz.Kafka.Net
             StateChanged?.Invoke(oldState, newState);
 
             return true;
+        }
+
+        private void RaiseStreamThreadStateChanged(string threadName, ThreadState oldState, ThreadState newState)
+        {
+            var handlers = StreamThreadStateChanged;
+            if (handlers == null)
+                return;
+
+            var publicOldState = StatusMapping.ToPublic(oldState);
+            var publicNewState = StatusMapping.ToPublic(newState);
+            // each handler is isolated, so a failing handler does not prevent the next ones from being called
+            foreach (var handler in handlers.GetInvocationList().Cast<StreamThreadStateListener>())
+            {
+                try
+                {
+                    handler(threadName, publicOldState, publicNewState);
+                }
+                catch (Exception e)
+                {
+                    logger.LogError(e, "{LogPrefix}StreamThreadStateChanged handler failed", logPrefix);
+                }
+            }
         }
 
         private void ValidateIsRunning()

@@ -3,6 +3,7 @@ using Confluent.Kafka;
 using Microsoft.Extensions.Logging;
 using Streamiz.Kafka.Net.Crosscutting;
 using Streamiz.Kafka.Net.Errors;
+using Streamiz.Kafka.Net.Processors.Internal;
 
 namespace Streamiz.Kafka.Net.Processors
 {
@@ -13,6 +14,7 @@ namespace Streamiz.Kafka.Net.Processors
         internal interface IStatestoreRestoreArgs
         {
             internal void TriggerStreamEvent(KafkaStream stream);
+            internal void Track(RestorationTracker tracker);
         }
 
         internal class StatestoreRestoreStartArgs : IStatestoreRestoreArgs
@@ -21,16 +23,20 @@ namespace Streamiz.Kafka.Net.Processors
             private readonly string _storeName;
             private readonly long _startOffset;
             private readonly long _endOffset;
+            private readonly long? _lastRestoredOffset;
 
+            // lastRestoredOffset: offset tracked as already restored, when it differs from startOffset
             internal StatestoreRestoreStartArgs(
                 TopicPartition topicPartition,
                 String storeName,
-                long startOffset, long endOffset)
+                long startOffset, long endOffset,
+                long? lastRestoredOffset = null)
             {
                 _topicPartition = topicPartition;
                 _storeName = storeName;
                 _startOffset = startOffset;
                 _endOffset = endOffset;
+                _lastRestoredOffset = lastRestoredOffset;
             }
 
             public override string ToString()
@@ -40,6 +46,11 @@ namespace Streamiz.Kafka.Net.Processors
             void IStatestoreRestoreArgs.TriggerStreamEvent(KafkaStream stream)
             {
                 stream.TriggerOnRestoreStartEvent(_topicPartition, _storeName, _startOffset, _endOffset);
+            }
+
+            void IStatestoreRestoreArgs.Track(RestorationTracker tracker)
+            {
+                tracker.OnStart(_storeName, _topicPartition, _lastRestoredOffset ?? _startOffset, _endOffset);
             }
         }
         
@@ -71,6 +82,11 @@ namespace Streamiz.Kafka.Net.Processors
             {
                 stream.TriggerOnRestoreBatchEvent(_topicPartition, _storeName, _batchEndOffset, _numRestored);
             }
+
+            void IStatestoreRestoreArgs.Track(RestorationTracker tracker)
+            {
+                tracker.OnBatch(_storeName, _topicPartition, _batchEndOffset);
+            }
         }
         
         internal class StatestoreRestoreEndArgs : IStatestoreRestoreArgs
@@ -99,6 +115,11 @@ namespace Streamiz.Kafka.Net.Processors
             {
                 stream.TriggerOnRestoreEndEvent(_topicPartition, _storeName, _totalRestored);
             }
+
+            void IStatestoreRestoreArgs.Track(RestorationTracker tracker)
+            {
+                tracker.OnEnd(_storeName, _topicPartition);
+            }
         }
         
         #endregion
@@ -107,6 +128,8 @@ namespace Streamiz.Kafka.Net.Processors
         private readonly KafkaStream stream;
         private static readonly object threadStatesLock = new();
 
+        internal RestorationTracker Tracker { get; } = new RestorationTracker();
+
         public StatestoreRestoreManager(KafkaStream stream)
         {
             this.stream = stream;
@@ -114,6 +137,8 @@ namespace Streamiz.Kafka.Net.Processors
 
         internal void StatestoreRestoreChange(IStatestoreRestoreArgs args)
         {
+            args.Track(Tracker);
+
             lock (threadStatesLock)
             {
                 if (stream != null)
