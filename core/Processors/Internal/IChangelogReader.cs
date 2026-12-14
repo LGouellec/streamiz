@@ -7,6 +7,8 @@ namespace Streamiz.Kafka.Net.Processors.Internal
     {
         void Restore();
         void Clear();
+        void FailRestorations();
+        void CancelRestorations();
         bool IsEmpty { get; }
         IEnumerable<TopicPartition> CompletedChangelogs { get; }
     }

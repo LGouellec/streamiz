@@ -27,6 +27,12 @@ namespace Streamiz.Kafka.Net.Processors.Internal
             /// 3 - when checkpointing the given written offsets from record collector
             /// </summary>
             internal long? Offset;
+
+            /// <summary>
+            /// true when <see cref="Offset"/> is the next changelog record to read (loaded from the checkpoint file or reset to
+            /// the low watermark) rather than the last restored one
+            /// </summary>
+            internal bool OffsetIsNextToRead;
         }
         internal readonly TaskId taskId;
         
@@ -189,6 +195,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                 if(storeMetadata != null)
                 {
                     storeMetadata.Offset = kv.Value;
+                    storeMetadata.OffsetIsNextToRead = false;
                     log.LogDebug($"State store {storeMetadata.Store.Name} updated to written offset {kv.Value} at changelog {kv.Key}");
                 }
             }
@@ -239,6 +246,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                     if (loadedCheckpoints.TryGetValue(kvStore.Value.ChangelogTopicPartition, out var offset))
                     {
                         kvStore.Value.Offset = offset != OffsetCheckpointFile.OFFSET_UNKNOWN ? offset : null;
+                        kvStore.Value.OffsetIsNextToRead = kvStore.Value.Offset.HasValue;
                         log.LogDebug($"State store {kvStore.Value.Store.Name} initialized from checkpoint with offset {offset} at changelog {kvStore.Value.ChangelogTopicPartition}");
                         loadedCheckpoints.Remove(kvStore.Value.ChangelogTopicPartition);
                     }
@@ -290,6 +298,7 @@ namespace Streamiz.Kafka.Net.Processors.Internal
                     storeMetadata.RestoreCallback(_record);
 
                 storeMetadata.Offset = endOffset;
+                storeMetadata.OffsetIsNextToRead = false;
             }
         }
     }
