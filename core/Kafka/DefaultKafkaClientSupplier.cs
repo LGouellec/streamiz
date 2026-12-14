@@ -121,7 +121,8 @@ namespace Streamiz.Kafka.Net.Kafka
                     config is StreamizConsumerConfig streamizConsumerConfig  && streamizConsumerConfig.Config != null ?
                         streamizConsumerConfig.Config.ApplicationId :
                         streamConfig.ApplicationId, 
-                    (config as StreamizConsumerConfig)?.ThreadId);
+                    (config as StreamizConsumerConfig)?.ThreadId,
+                    readCommitted: (config.IsolationLevel ?? IsolationLevel.ReadCommitted) == IsolationLevel.ReadCommitted);
                 consumerStatisticsHandler.Register(MetricsRegistry);
                 builder.SetStatisticsHandler((c, stat) =>
                 {

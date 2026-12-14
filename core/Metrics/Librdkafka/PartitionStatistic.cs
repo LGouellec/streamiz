@@ -46,7 +46,7 @@ namespace Streamiz.Kafka.Net.Metrics.Librdkafka
         [JsonProperty(PropertyName = "fetchq_size")]
         public long NumberOfBytesPreFetchedMessages; // Gauge
 
-        [JsonProperty(PropertyName = "fetch_size")]
+        [JsonProperty(PropertyName = "fetch_state")]
         public string _FetchState;
 
         public PartitionState FetchState;
