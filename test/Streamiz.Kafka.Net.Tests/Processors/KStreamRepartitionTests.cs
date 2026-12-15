@@ -15,7 +15,7 @@ namespace Streamiz.Kafka.Net.Tests.Processors
 {
     public class KStreamRepartitionTests
     {
-        private IEnumerable<ConsumeResult<string, string>> SetupTest(Action<StreamBuilder> builderFunction, TopologyTestDriver.Mode mode = TopologyTestDriver.Mode.SYNC_TASK, int numberPartition = 1, Action<StreamConfig> configure = null)
+        private static List<ConsumeResult<string, string>> SetupTest(Action<StreamBuilder> builderFunction, TopologyTestDriver.Mode mode = TopologyTestDriver.Mode.SYNC_TASK, int numberPartition = 1, Action<StreamConfig> configure = null)
         {
             var config = new StreamConfig<StringSerDes, StringSerDes>
             {
@@ -28,7 +28,7 @@ namespace Streamiz.Kafka.Net.Tests.Processors
 
             Topology t = builder.Build();
 
-            IKafkaSupplier supplier = mode == TopologyTestDriver.Mode.ASYNC_CLUSTER_IN_MEMORY
+            MockKafkaSupplier supplier = mode == TopologyTestDriver.Mode.ASYNC_CLUSTER_IN_MEMORY
                 ? new MockKafkaSupplier(numberPartition)
                 : null;
 

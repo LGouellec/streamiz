@@ -65,8 +65,6 @@ namespace Streamiz.Kafka.Net.Mock.Sync
             }
         }
 
-        internal void CreateTopic(string topicName) => CreateTopic(topicName, -1);
-
         /// <summary>
         /// Set the number of partitions of a topic, creating it if needed.
         /// </summary>
@@ -78,6 +76,8 @@ namespace Streamiz.Kafka.Net.Mock.Sync
                 partitionCounts[topicName] = partitions;
             }
         }
+
+        internal void CreateTopic(string topicName) => CreateTopic(topicName, -1);
 
         /// <summary>
         /// Create a topic if it does not exist.

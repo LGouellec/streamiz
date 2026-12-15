@@ -113,7 +113,7 @@ namespace Streamiz.Kafka.Net.Tests.Private
             try
             {
                 Library.Load();
-                rd_kafka_msg_partitioner_murmur2(IntPtr.Zero, new byte[] { 1 }, (UIntPtr)1, 1, IntPtr.Zero, IntPtr.Zero);
+                _ = rd_kafka_msg_partitioner_murmur2(IntPtr.Zero, new byte[] { 1 }, (UIntPtr)1, 1, IntPtr.Zero, IntPtr.Zero);
             }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
             {
