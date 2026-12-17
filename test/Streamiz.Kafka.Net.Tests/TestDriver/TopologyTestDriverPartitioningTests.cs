@@ -15,6 +15,9 @@ namespace Streamiz.Kafka.Net.Tests.TestDriver
 {
     public class TopologyTestDriverPartitioningTests
     {
+        private static readonly string[] LeftRight = { "left", "right" };
+        private static readonly string[] CaseVariants = { "A", "a" };
+
         private static readonly string[] Keys = Enumerable.Range(0, 40).Select(i => $"key-{i}").ToArray();
 
         private static StreamConfig<StringSerDes, StringSerDes> Config(string applicationId = "test-partitioning")
@@ -316,7 +319,7 @@ namespace Streamiz.Kafka.Net.Tests.TestDriver
             var right = driver.CreateInputTopic<string, string>("right");
             var output = driver.CreateOutputTopic<string, string>("output");
 
-            CollectionAssert.AreEqual(new[] { "left", "right" }, driver.GetCoPartitionedTopicGroups().Single());
+            CollectionAssert.AreEqual(LeftRight, driver.GetCoPartitionedTopicGroups().Single());
             PartitioningAssert.CoPartitioned(driver);
             PartitioningAssert.CoPartitioned(driver, "left", "right", "output");
 
@@ -391,7 +394,7 @@ namespace Streamiz.Kafka.Net.Tests.TestDriver
                 }),
                 StringComparer.Ordinal);
             Assert.Throws<PartitioningAssertionException>(() => PartitioningAssert.KeysOnSinglePartition(
-                new[] { "A", "a" }.Select((k, i) => new ConsumeResult<string, string>
+                CaseVariants.Select((k, i) => new ConsumeResult<string, string>
                 {
                     Topic = "t", Partition = i, Message = new Message<string, string> { Key = k }
                 }),

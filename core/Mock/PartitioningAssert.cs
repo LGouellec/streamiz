@@ -40,7 +40,7 @@ namespace Streamiz.Kafka.Net.Mock
                 throw new ArgumentNullException(nameof(records));
 
             var errors = records
-                .Where(r => r.Message.Key != null)
+                .Where(r => (object)r.Message.Key != null)
                 .GroupBy(r => r.Topic)
                 .SelectMany(topic => topic
                     .GroupBy(r => r.Message.Key, keyComparer ?? EqualityComparer<K>.Default)
@@ -49,7 +49,7 @@ namespace Streamiz.Kafka.Net.Mock
                 .Select(x => $"key '{x.key}' is on partitions {string.Join(", ", x.partitions)} of topic {x.topic}")
                 .ToList();
 
-            if (errors.Any())
+            if (errors.Count > 0)
                 throw new PartitioningAssertionException(
                     $"Records with the same key must be on the same partition: {string.Join("; ", errors)}");
         }
@@ -79,7 +79,7 @@ namespace Streamiz.Kafka.Net.Mock
                 .Select(x => $"key '{x.record.Message.Key}' is on partition {x.record.Partition.Value} of topic {x.record.Topic} instead of {x.expected}")
                 .ToList();
 
-            if (errors.Any())
+            if (errors.Count > 0)
                 throw new PartitioningAssertionException(
                     $"Records are not partitioned by their key: {string.Join("; ", errors)}");
         }
@@ -106,7 +106,7 @@ namespace Streamiz.Kafka.Net.Mock
                 .Select(g => string.Join(", ", g.Select(t => $"{t.topic} ({t.partitions} partitions)")))
                 .ToList();
 
-            if (errors.Any())
+            if (errors.Count > 0)
                 throw new PartitioningAssertionException(
                     $"Topics are not co-partitioned: {string.Join("; ", errors)}");
         }
