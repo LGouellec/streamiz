@@ -250,12 +250,20 @@ namespace Streamiz.Kafka.Net.Processors.Internal
             var topic = topology.StoresToTopics[store.Name];
             var metadata = adminClient.GetMetadata(topic, TimeSpan.FromMilliseconds(10000));
 
-            if (metadata == null || metadata.Topics.Count == 0)
+            var topicMetadata = metadata?.Topics.SingleOrDefault();
+
+            // the topic can be returned with an error and without any partition
+            if (topicMetadata?.Error != null && topicMetadata.Error.IsError)
+            {
+                throw new StreamsException($"Failed to retrieve metadata for topic {topic} when initializing global store {store.Name}. Error: {topicMetadata.Error.Code} ({topicMetadata.Error.Reason})");
+            }
+
+            if (topicMetadata?.Partitions == null || topicMetadata.Partitions.Count == 0)
             {
                 throw new StreamsException($"There are no partitions available for topic {topic} when initializing global store {store.Name}");
             }
 
-            var result = metadata.Topics.Single().Partitions.Select(partition => new TopicPartition(topic, partition.PartitionId));
+            var result = topicMetadata.Partitions.Select(partition => new TopicPartition(topic, partition.PartitionId));
             return result;
         }
 
