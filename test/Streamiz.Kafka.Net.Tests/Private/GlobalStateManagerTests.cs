@@ -424,6 +424,48 @@ namespace Streamiz.Kafka.Net.Tests.Private
         }
 
         [Test]
+        public void TopicMetadataErrorThrowsAndLeavesNoPhantomEntry()
+        {
+            var error = new Error(ErrorCode.UnknownTopicOrPart);
+            RegisterStoreOnInitWithTopicMetadata(new List<PartitionMetadata>(), error);
+
+            var exception = Assert.Throws<StreamsException>(() => stateManager.Initialize());
+
+            Assert.AreEqual(
+                $"Failed to retrieve metadata for topic {kvStoreTopic} when initializing global store {kvStoreName}. Error: {error.Code} ({error.Reason})",
+                exception.Message);
+            Assert.IsEmpty(Restorations());
+        }
+
+        [Test]
+        public void TopicMetadataWithoutPartitionsThrowsAndLeavesNoPhantomEntry()
+        {
+            RegisterStoreOnInitWithTopicMetadata(new List<PartitionMetadata>(), new Error(ErrorCode.NoError));
+
+            var exception = Assert.Throws<StreamsException>(() => stateManager.Initialize());
+
+            Assert.AreEqual(
+                $"There are no partitions available for topic {kvStoreTopic} when initializing global store {kvStoreName}",
+                exception.Message);
+            Assert.IsEmpty(Restorations());
+        }
+
+        [Test]
+        public void TopicMetadataWithoutErrorRestoresTheStore()
+        {
+            var noError = new Error(ErrorCode.NoError);
+            RegisterStoreOnInitWithTopicMetadata(
+                new List<PartitionMetadata> {new PartitionMetadata(0, 0, new int[] { }, new int[] { }, noError)},
+                noError);
+
+            stateManager.Initialize();
+
+            var restoration = Restorations().Single();
+            Assert.AreEqual(new TopicPartition(kvStoreTopic, 0), restoration.TopicPartition);
+            Assert.AreEqual(RestorationStatus.Restored, restoration.Status);
+        }
+
+        [Test]
         public void FailureWhileRestoringMarksTheStoreFailedAndKeepsRestoredStoresRestored()
         {
             var boom = new InvalidOperationException("boom");
@@ -517,6 +559,19 @@ namespace Streamiz.Kafka.Net.Tests.Private
             store.Setup(kvStore => kvStore.IsOpen).Returns(isOpen);
             store.Setup(kvStore => kvStore.Persistent).Returns(true);
             return store;
+        }
+
+        private void RegisterStoreOnInitWithTopicMetadata(List<PartitionMetadata> partitions, Error error)
+        {
+            kvStoreMock
+                .Setup(s => s.Init(context, It.IsAny<IStateStore>()))
+                .Callback((ProcessorContext c, IStateStore store) => { stateManager.Register(store, (r) => { }); });
+
+            adminClientMock.Setup(client => client.GetMetadata(kvStoreTopic, It.IsAny<TimeSpan>())).Returns(
+                new Metadata(
+                    null,
+                    new List<TopicMetadata> {new TopicMetadata(kvStoreTopic, partitions, error)},
+                    0, ""));
         }
 
         private void RegisterPartitionInAdminClient(string topic)
